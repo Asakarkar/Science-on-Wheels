@@ -6,6 +6,7 @@ import { resourceMap, idModels, searchableFields } from "../config/resourceConfi
 import { normalizePayload, newId } from "../utils/normalizer";
 import { formatPrismaError } from "../utils/errorFormatter";
 import { audit } from "../utils/audit";
+import { createResourceSchemas, updateResourceSchemas } from "../utils/resourceSchemas";
 
 export async function listResources(req: Request, res: Response, next: NextFunction): Promise<void> {
   const resource = String(req.params.resource);
@@ -253,19 +254,34 @@ export async function updateRolePermissions(req: Request, res: Response): Promis
 
 export async function createResource(req: Request, res: Response, next: NextFunction): Promise<void> {
   const resource = String(req.params.resource);
-  if (resource === "inventoryInvoiceLines") {
-    res.status(405).json({ message: "Imported invoice lines are read-only" });
+  if (resource === "inventoryInvoiceLines" || resource === "schoolScheduleEntries") {
+    res.status(405).json({ message: "Imported schedule and invoice records are read-only" });
     return;
   }
   if (resource === "auditLogs") {
-    res.status(403).json({ message: "Audit logs are strictly append-only and cannot be deleted." });
+    res.status(403).json({ message: "Audit logs are strictly append-only and cannot be manually created." });
     return;
   }
   const delegateName = resourceMap[resource];
   if (!delegateName || !idModels.has(resource)) return next();
+
+  const schema = createResourceSchemas[resource];
+  if (!schema) {
+    res.status(405).json({ message: `Resource '${resource}' does not support direct creation.` });
+    return;
+  }
+
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      message: "Validation failed: " + parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join(", "),
+    });
+    return;
+  }
+
   const delegate = (prisma as any)[delegateName];
-  const data = normalizePayload(req.body);
-  if (!data.id) data.id = newId();
+  const data = normalizePayload(parsed.data);
+  data.id = newId();
 
   if (resource === "users") {
     if (!data.email || !data.password) {
@@ -286,7 +302,9 @@ export async function createResource(req: Request, res: Response, next: NextFunc
     data.roleId = roleRecord.id;
     if (data.roleEnum === "SUPER_ADMIN") data.regionId = null;
   }
-  if (resource === "systemConfig") data.updatedAt = new Date();
+  if (resource === "systemConfig" || resource === "routes" || resource === "trips") {
+    data.updatedAt = new Date();
+  }
   if (resource === "announcements" && !data.targetRoles) data.targetRoles = ["SUPER_ADMIN"];
   if (resource === "roles" && !data.name) {
     res.status(400).json({ message: "Role name is required" });
@@ -338,9 +356,6 @@ export async function createResource(req: Request, res: Response, next: NextFunc
       if (defaultBlock) data.blockId = defaultBlock.id;
     }
   }
-
-  delete data.adminUserId;
-  delete data.busId;
 
   try {
     if (resource === "inventoryTransactions") {
@@ -401,20 +416,37 @@ export async function createResource(req: Request, res: Response, next: NextFunc
 export async function updateResource(req: Request, res: Response, next: NextFunction): Promise<void> {
   const resource = String(req.params.resource);
   const id = String(req.params.id);
-  if (resource === "inventoryInvoiceLines") {
-    res.status(405).json({ message: "Imported invoice lines are read-only" });
+  if (resource === "inventoryInvoiceLines" || resource === "schoolScheduleEntries") {
+    res.status(405).json({ message: "Imported schedule and invoice records are read-only" });
     return;
   }
   if (resource === "auditLogs") {
-    res.status(403).json({ message: "Audit logs are strictly append-only and cannot be deleted." });
+    res.status(403).json({ message: "Audit logs are strictly append-only and cannot be modified." });
     return;
   }
   const delegateName = resourceMap[resource];
   if (!delegateName) return next();
+
+  const schema = updateResourceSchemas[resource];
+  if (!schema) {
+    res.status(405).json({ message: `Resource '${resource}' does not support direct modification.` });
+    return;
+  }
+
+  const parsed = schema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      message: "Validation failed: " + parsed.error.issues.map((i) => `${i.path.join(".") || "body"}: ${i.message}`).join(", "),
+    });
+    return;
+  }
+
   const delegate = (prisma as any)[delegateName];
-  const data = normalizePayload(req.body);
+  const data = normalizePayload(parsed.data);
   delete data.id;
-  if (resource === "systemConfig") data.updatedAt = new Date();
+  if (resource === "systemConfig" || resource === "routes" || resource === "trips") {
+    data.updatedAt = new Date();
+  }
   if (resource === "users" && data.password) {
     data.passwordHash = await hashPassword(String(data.password));
     delete data.password;
@@ -504,8 +536,6 @@ export async function updateResource(req: Request, res: Response, next: NextFunc
     delete data.Block;
     delete data._count;
   }
-  delete data.adminUserId;
-  delete data.busId;
 
   try {
     const row = await delegate.update({ where: { id }, data });

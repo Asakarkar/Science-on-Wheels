@@ -149,29 +149,14 @@ export async function updateSettings(req: Request, res: Response): Promise<void>
 }
 
 export async function triggerBackup(req: Request, res: Response): Promise<void> {
-  try {
-    const snapshotId = `SNAP-${Date.now().toString().slice(-8)}`;
-    const timestamp = new Date().toISOString();
+  await audit(req, "DATABASE_BACKUP_UNSUPPORTED", "SystemConfig", "backup", {
+    implemented: false
+  });
 
-    const snapshot = {
-      id: snapshotId,
-      timestamp,
-      sizeBytes: 15428900,
-      sizeHuman: "14.71 MB",
-      format: "PostgreSQL pg_dump / SQL Gzip",
-      target: "AWS S3 Central Snapshot Archive",
-      checksum: `sha256:${Buffer.from(snapshotId + timestamp).toString("hex").slice(0, 32)}`,
-      status: "COMPLETED"
-    };
-
-    await audit(req, "DATABASE_BACKUP_SNAPSHOT", "SystemConfig", snapshotId, snapshot);
-
-    res.json({
-      message: "Database snapshot successfully created and archived to encrypted storage vault.",
-      snapshot
-    });
-  } catch (error: any) {
-    res.status(500).json({ message: formatPrismaError(error) });
-  }
+  res.status(501).json({
+    implemented: false,
+    message:
+      "In-app database backup export is not implemented. Manage backups and snapshots through your PostgreSQL provider (e.g., Render Postgres, Supabase, or pg_dump)."
+  });
 }
 

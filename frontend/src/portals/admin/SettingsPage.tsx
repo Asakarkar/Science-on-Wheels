@@ -76,8 +76,7 @@ export function SettingsPage() {
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState("");
   const [error, setError] = useState("");
-  const [backupLoading, setBackupLoading] = useState(false);
-  const [backupResult, setBackupResult] = useState<any>(null);
+  const [backupNotice, setBackupNotice] = useState("");
 
   const sections = [
     { key: "organization", label: "Organization Profile", icon: "🏢", desc: "NGO name, registration, logo & headquarters details" },
@@ -133,19 +132,18 @@ export function SettingsPage() {
     }
   }
 
-  async function handleTriggerBackup() {
-    if (!confirm("Initiate immediate PostgreSQL database snapshot export?")) return;
-    setBackupLoading(true);
+  async function handleCheckBackupCapability() {
+    setBackupNotice("");
     try {
-      const res = await apiClient<{ message: string; snapshot: any }>("/super-admin/settings/backup", {
+      const res = await apiClient<{ message: string }>("/super-admin/settings/backup", {
         method: "POST"
       });
-      setBackupResult(res.snapshot);
-      alert(res.message);
+      setBackupNotice(res.message);
     } catch (err: any) {
-      alert("Backup initiation failed: " + (err?.message || "Error"));
-    } finally {
-      setBackupLoading(false);
+      setBackupNotice(
+        err?.message ||
+          "In-app database backup export is not implemented. Manage backups through your PostgreSQL provider."
+      );
     }
   }
 
@@ -672,42 +670,44 @@ export function SettingsPage() {
                 <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
                   <div style={{ borderBottom: "1px solid #e2e8f0", paddingBottom: "0.75rem" }}>
                     <h3 style={{ margin: 0, fontSize: "1.15rem", color: "#0f172a" }}>Database Backup & Snapshot Archives</h3>
-                    <p style={{ margin: "3px 0 0", fontSize: "12.5px", color: "#64748b" }}>Manage automated snapshot procedures and on-demand recovery dumps.</p>
+                    <p style={{ margin: "3px 0 0", fontSize: "12.5px", color: "#64748b" }}>Infrastructure backup status and recovery guidance.</p>
+                  </div>
+
+                  <div style={{ background: "#fffbeb", padding: "1rem", borderRadius: "8px", border: "1px solid #fcd34d", fontSize: "13px", color: "#92400e" }}>
+                    <div style={{ fontWeight: 700 }}>In-App Database Backups Not Implemented</div>
+                    <div style={{ marginTop: "4px" }}>
+                      Automated and on-demand database snapshots are not executed by this web application. Configure scheduled backups and point-in-time recovery directly in your PostgreSQL provider (e.g., Render Postgres, Supabase, or <code>pg_dump</code>).
+                    </div>
                   </div>
 
                   <div style={{ background: "#f8fafc", padding: "1rem", borderRadius: "8px", border: "1px solid #e2e8f0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                     <div>
                       <div style={{ fontWeight: 600, color: "#0f172a" }}>On-Demand Database Snapshot</div>
                       <div style={{ fontSize: "12px", color: "#64748b", marginTop: "2px" }}>
-                        Archive full database tables, schema and seed records into encrypted storage.
+                        Unavailable in-app — use infrastructure-level PostgreSQL snapshots.
                       </div>
                     </div>
                     <button
                       type="button"
-                      disabled={backupLoading}
-                      onClick={handleTriggerBackup}
+                      onClick={handleCheckBackupCapability}
                       style={{
                         padding: "0.55rem 1.1rem",
                         borderRadius: "6px",
-                        border: "none",
-                        background: "#4f46e5",
-                        color: "#ffffff",
+                        border: "1px solid #cbd5e1",
+                        background: "#e2e8f0",
+                        color: "#475569",
                         fontWeight: 600,
                         fontSize: "13px",
                         cursor: "pointer"
                       }}
                     >
-                      {backupLoading ? "Exporting..." : "💾 Trigger Snapshot"}
+                      Backup Unavailable
                     </button>
                   </div>
 
-                  {backupResult && (
-                    <div style={{ background: "#f0fdf4", padding: "1rem", borderRadius: "8px", border: "1px solid #86efac", fontSize: "13px" }}>
-                      <div style={{ fontWeight: 700, color: "#16a34a" }}>✓ Backup Snapshot Generated Successfully</div>
-                      <div style={{ marginTop: "4px" }}>Snapshot ID: <code>{backupResult.id}</code></div>
-                      <div>Archive Size: <strong>{backupResult.sizeHuman}</strong></div>
-                      <div>Checksum: <code>{backupResult.checksum}</code></div>
-                      <div>Vault Target: {backupResult.target}</div>
+                  {backupNotice && (
+                    <div style={{ background: "#fef2f2", padding: "1rem", borderRadius: "8px", border: "1px solid #fecaca", fontSize: "13px", color: "#991b1b" }}>
+                      {backupNotice}
                     </div>
                   )}
                 </div>

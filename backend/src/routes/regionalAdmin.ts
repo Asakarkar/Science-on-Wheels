@@ -44,6 +44,40 @@ const resourceMap: Record<string, string> = {
   teachers: "teacher",
 };
 
+function getRegionalEquipmentWhere(regionId: string, regionName?: string) {
+  const depotMarkers: Record<string, any>[] = [
+    { busId: null, storageUnit: `Regional Depot (${regionId})` },
+    { busId: null, storageUnit: { contains: `[${regionId}]` } },
+  ];
+  if (regionName) {
+    depotMarkers.push({
+      busId: null,
+      storageUnit: `Regional Depot (${regionName})`,
+    });
+  }
+  return {
+    OR: [{ Bus: { regionId } }, ...depotMarkers],
+  };
+}
+
+function isEquipmentInRegion(
+  eq: { busId: string | null; storageUnit: string | null; Bus?: { regionId: string } | null },
+  regionId: string,
+  regionName?: string
+): boolean {
+  if (eq.Bus) {
+    return eq.Bus.regionId === regionId;
+  }
+  if (eq.busId !== null || !eq.storageUnit) {
+    return false;
+  }
+  return (
+    eq.storageUnit === `Regional Depot (${regionId})` ||
+    eq.storageUnit.includes(`[${regionId}]`) ||
+    (Boolean(regionName) && eq.storageUnit === `Regional Depot (${regionName})`)
+  );
+}
+
 function getRegionId(res: any): string {
   return res.locals.user.regionId as string;
 }
@@ -92,8 +126,16 @@ regionalAdminRouter.get("/overview", async (req: AuthenticatedRequest, res, next
     const dayEnd = new Date(dayStart);
     dayEnd.setDate(dayEnd.getDate() + 1);
 
+    const region = await prisma.region.findUnique({
+      where: { id: regionId },
+      select: {
+        id: true,
+        name: true,
+        State: { select: { id: true, name: true, code: true } },
+      },
+    });
+
     const [
-      region,
       adminUser,
       districtsCount,
       blocksCount,
@@ -115,14 +157,6 @@ regionalAdminRouter.get("/overview", async (req: AuthenticatedRequest, res, next
       pendingAllocationsCount,
       feedbackRecords,
     ] = await Promise.all([
-      prisma.region.findUnique({
-        where: { id: regionId },
-        select: {
-          id: true,
-          name: true,
-          State: { select: { id: true, name: true, code: true } },
-        },
-      }),
       prisma.user.findUnique({
         where: { id: req.userId },
         select: { id: true, name: true, email: true, phone: true },
@@ -161,9 +195,7 @@ regionalAdminRouter.get("/overview", async (req: AuthenticatedRequest, res, next
         },
       }),
       prisma.equipment.findMany({
-        where: {
-          Bus: { regionId },
-        },
+        where: getRegionalEquipmentWhere(regionId, region?.name),
         include: { Bus: { select: { id: true, busCode: true, registrationNumber: true } } },
       }),
       prisma.auditLog.findMany({
@@ -1179,7 +1211,7 @@ regionalAdminRouter.post("/inventory/central-transfers/:id/receive", async (req:
       await prisma.equipment.update({
         where: { id: meta.equipmentId },
         data: {
-          storageUnit: `Regional Depot (${regionName})`,
+          storageUnit: `Regional Depot (${regionName}) [${regionId}]`,
           status: "AVAILABLE",
         },
       });
@@ -1270,9 +1302,26 @@ regionalAdminRouter.post("/inventory/allocate-school", async (req: Authenticated
         return res.status(400).json({ message: "Consumable item must be selected." });
       }
 
-      const consumable = await prisma.consumable.findUnique({ where: { id: consumableId } });
+      const consumable = await prisma.consumable.findUnique({
+        where: { id: consumableId },
+        include: {
+          InventoryTransaction: {
+            where: {
+              OR: [
+                { bus: { regionId } },
+                { referenceId: regionId, referenceType: { startsWith: "ALLOCATION" } },
+              ],
+            },
+            select: { id: true },
+            take: 1,
+          },
+        },
+      });
       if (!consumable) {
         return res.status(404).json({ message: "Consumable not found." });
+      }
+      if (consumable.InventoryTransaction.length === 0) {
+        return res.status(403).json({ message: "Consumable does not belong to your assigned region." });
       }
 
       const meta = {
@@ -1323,9 +1372,19 @@ regionalAdminRouter.post("/inventory/allocate-school", async (req: Authenticated
         return res.status(400).json({ message: "Equipment asset must be selected." });
       }
 
-      const eq = await prisma.equipment.findUnique({ where: { id: equipmentId } });
+      const eq = await prisma.equipment.findUnique({
+        where: { id: equipmentId },
+        include: { Bus: { select: { regionId: true } } },
+      });
       if (!eq) {
         return res.status(404).json({ message: "Equipment asset not found." });
+      }
+      const regionRecord = await prisma.region.findUnique({
+        where: { id: regionId },
+        select: { name: true },
+      });
+      if (!isEquipmentInRegion(eq, regionId, regionRecord?.name)) {
+        return res.status(403).json({ message: "Equipment asset does not belong to your assigned region." });
       }
 
       // Update equipment to bus storage with school tag
@@ -1372,25 +1431,30 @@ regionalAdminRouter.post("/inventory/allocate-school", async (req: Authenticated
 regionalAdminRouter.get("/inventory/allocations", async (req: AuthenticatedRequest, res) => {
   const regionId = getRegionId(res);
 
-  const [transactions, schools, buses] = await Promise.all([
-    prisma.inventoryTransaction.findMany({
-      where: {
-        OR: [
-          { referenceType: "SCHOOL_ALLOCATION" },
-          { bus: { regionId } },
-        ],
-      },
-      include: {
-        consumable: true,
-        bus: { select: { id: true, busCode: true, registrationNumber: true } },
-        performedBy: { select: { id: true, name: true } },
-      },
-      orderBy: { timestamp: "desc" },
-      take: 100,
-    }),
+  const [schools, buses] = await Promise.all([
     prisma.school.findMany({ where: { regionId }, select: { id: true, name: true } }),
     prisma.bus.findMany({ where: { regionId }, select: { id: true, busCode: true, registrationNumber: true } }),
   ]);
+
+  const schoolIds = schools.map((s) => s.id);
+
+  const transactions = await prisma.inventoryTransaction.findMany({
+    where: {
+      OR: [
+        { bus: { regionId } },
+        ...(schoolIds.length > 0
+          ? [{ referenceType: "SCHOOL_ALLOCATION", referenceId: { in: schoolIds } }]
+          : []),
+      ],
+    },
+    include: {
+      consumable: true,
+      bus: { select: { id: true, busCode: true, registrationNumber: true } },
+      performedBy: { select: { id: true, name: true } },
+    },
+    orderBy: { timestamp: "desc" },
+    take: 100,
+  });
 
   const schoolMap = new Map(schools.map((s) => [s.id, s.name]));
 
@@ -1856,6 +1920,10 @@ regionalAdminRouter.post("/reports/reviews/:eventId", async (req: AuthenticatedR
  */
 regionalAdminRouter.get("/reports/data", async (req: AuthenticatedRequest, res) => {
   const regionId = getRegionId(res);
+  const regionRecord = await prisma.region.findUnique({
+    where: { id: regionId },
+    select: { name: true },
+  });
 
   const [schools, buses, staff, consumables, equipment, allocations, visits] = await Promise.all([
     prisma.school.findMany({
@@ -1889,19 +1957,13 @@ regionalAdminRouter.get("/reports/data", async (req: AuthenticatedRequest, res) 
       },
     }),
     prisma.equipment.findMany({
-      where: {
-        OR: [
-          { Bus: { regionId } },
-          { storageUnit: { contains: regionId } },
-        ],
-      },
+      where: getRegionalEquipmentWhere(regionId, regionRecord?.name),
       include: { Bus: { select: { busCode: true, registrationNumber: true } } },
     }),
     prisma.inventoryTransaction.findMany({
       where: {
         OR: [
           { referenceId: regionId, referenceType: { startsWith: "ALLOCATION" } },
-          { referenceType: "SCHOOL_ALLOCATION" },
           { bus: { regionId } },
         ],
       },
@@ -2041,20 +2103,8 @@ regionalAdminRouter.get("/notifications", async (req: AuthenticatedRequest, res)
 // 10. GENERIC / LEGACY RESOURCE HANDLERS (for backwards compatibility)
 // =========================================================================
 
-regionalAdminRouter.get(["/resource/:resource", "/:resource"], async (req, res, next) => {
-  const resource = String(req.params.resource);
-  const delegateName = resourceMap[resource];
-
-  if (!delegateName) {
-    return next();
-  }
-
-  const take = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
-  const search = String(req.query.search || "").trim();
-  const regionId = getRegionId(res);
-  const delegate = (prisma as any)[delegateName];
-
-  const regionalWhere: Record<string, Record<string, any>> = {
+function getRegionalWhere(regionId: string, regionName?: string): Record<string, Record<string, any>> {
+  return {
     districts: { regionId },
     blocks: { District: { regionId } },
     schools: { regionId },
@@ -2064,12 +2114,7 @@ regionalAdminRouter.get(["/resource/:resource", "/:resource"], async (req, res, 
     maintenance: { Bus: { regionId } },
     registrations: { School: { regionId } },
     experiments: {},
-    equipment: {
-      OR: [
-        { Bus: { regionId } },
-        { storageUnit: { contains: regionId } },
-      ],
-    },
+    equipment: getRegionalEquipmentWhere(regionId, regionName),
     consumables: {
       InventoryTransaction: {
         some: {
@@ -2090,11 +2135,31 @@ regionalAdminRouter.get(["/resource/:resource", "/:resource"], async (req, res, 
     issues: { regionId },
     attendance: { Event: { School: { regionId } } },
     staffTravel: { regionId },
-    activity: {},
+    activity: { User: { regionId } },
     curriculum: {},
     students: { School: { regionId } },
     teachers: { School: { regionId } },
   };
+}
+
+regionalAdminRouter.get(["/resource/:resource", "/:resource"], async (req, res, next) => {
+  const resource = String(req.params.resource);
+  const delegateName = resourceMap[resource];
+
+  if (!delegateName) {
+    return next();
+  }
+
+  const take = Math.min(Math.max(Number(req.query.limit) || 100, 1), 500);
+  const search = String(req.query.search || "").trim();
+  const regionId = getRegionId(res);
+  const delegate = (prisma as any)[delegateName];
+  const regionRecord =
+    resource === "equipment"
+      ? await prisma.region.findUnique({ where: { id: regionId }, select: { name: true } })
+      : null;
+
+  const regionalWhere = getRegionalWhere(regionId, regionRecord?.name);
 
   const where: Record<string, any> = {
     ...(regionalWhere[resource] || {}),
@@ -2140,7 +2205,7 @@ regionalAdminRouter.get(["/resource/:resource", "/:resource"], async (req, res, 
   if (req.query.category) {
     where.category = String(req.query.category);
   }
-  if (req.query.roleEnum) {
+  if (req.query.roleEnum && !where.roleEnum) {
     where.roleEnum = String(req.query.roleEnum);
   }
 
@@ -2180,10 +2245,14 @@ regionalAdminRouter.get("/reports/:resource.csv", async (req, res) => {
   const delegate = (prisma as any)[delegateName];
 
   try {
-    const where: any = {};
-    if (["schools", "staff", "buses", "labs", "issues"].includes(resource)) {
-      where.regionId = regionId;
-    }
+    const regionRecord =
+      resource === "equipment"
+        ? await prisma.region.findUnique({ where: { id: regionId }, select: { name: true } })
+        : null;
+    const regionalWhere = getRegionalWhere(regionId, regionRecord?.name);
+    const where: Record<string, any> = {
+      ...(regionalWhere[resource] || {}),
+    };
 
     const rows = await delegate.findMany({ where, take: 500 });
     if (!rows.length) {
@@ -2197,7 +2266,11 @@ regionalAdminRouter.get("/reports/:resource.csv", async (req, res) => {
       const line = headers.map((h) => {
         const val = row[h];
         if (val === null || val === undefined) return '""';
-        return `"${String(val).replace(/"/g, '""')}"`;
+        let str = String(val);
+        if (/^[=+\-@\t\r]/.test(str)) {
+          str = `'${str}`;
+        }
+        return `"${str.replace(/"/g, '""')}"`;
       });
       csvLines.push(line.join(","));
     }
@@ -2230,6 +2303,15 @@ regionalAdminRouter.post(
     }
 
     try {
+      if (parsed.data.busId) {
+        const ownedBus = await prisma.bus.findFirst({
+          where: { id: parsed.data.busId, regionId },
+        });
+        if (!ownedBus) {
+          return res.status(403).json({ message: "Selected bus does not belong to your assigned region." });
+        }
+      }
+
       const consumable = await prisma.consumable.create({
         data: {
           id: "con-" + crypto.randomUUID().slice(0, 8),
@@ -2250,6 +2332,18 @@ regionalAdminRouter.post(
             quantity: parsed.data.currentStock,
             type: "RECEIPT",
             notes: "Initial regional stock receipt",
+            performedById: req.userId,
+          },
+        });
+      } else {
+        await prisma.inventoryTransaction.create({
+          data: {
+            consumableId: consumable.id,
+            quantity: parsed.data.currentStock,
+            type: "RECEIPT",
+            referenceType: "ALLOCATION_REGIONAL_DEPOT",
+            referenceId: regionId,
+            notes: "Initial regional depot registration",
             performedById: req.userId,
           },
         });
@@ -2287,6 +2381,15 @@ regionalAdminRouter.post(
     }
 
     try {
+      if (parsed.data.busId) {
+        const ownedBus = await prisma.bus.findFirst({
+          where: { id: parsed.data.busId, regionId },
+        });
+        if (!ownedBus) {
+          return res.status(403).json({ message: "Selected bus does not belong to your assigned region." });
+        }
+      }
+
       const equipment = await prisma.equipment.create({
         data: {
           id: "eq-" + crypto.randomUUID().slice(0, 8),
@@ -2297,7 +2400,7 @@ regionalAdminRouter.post(
           cost: parsed.data.cost,
           purchaseDate: parsed.data.purchaseDate ? new Date(parsed.data.purchaseDate) : new Date(),
           status: parsed.data.status,
-          storageUnit: parsed.data.busId ? "Assigned to Bus" : "Regional Depot",
+          storageUnit: parsed.data.busId ? "Assigned to Bus" : `Regional Depot (${regionId})`,
         },
       });
 
@@ -2316,6 +2419,7 @@ regionalAdminRouter.post(
 regionalAdminRouter.patch(
   ["/consumables/:id", "/resource/consumables/:id"],
   async (req: AuthenticatedRequest, res) => {
+    const regionId = getRegionId(res);
     const id = String(req.params.id);
     const schema = z.object({
       name: z.string().optional(),
@@ -2332,6 +2436,23 @@ regionalAdminRouter.patch(
     }
 
     try {
+      const existing = await prisma.consumable.findFirst({
+        where: {
+          id,
+          InventoryTransaction: {
+            some: {
+              OR: [
+                { bus: { regionId } },
+                { referenceId: regionId, referenceType: { startsWith: "ALLOCATION" } },
+              ],
+            },
+          },
+        },
+      });
+      if (!existing) {
+        return res.status(404).json({ message: "Consumable not found in your assigned region" });
+      }
+
       const dataToUpdate: any = { ...parsed.data };
       if (parsed.data.expiryDate !== undefined) {
         dataToUpdate.expiryDate = parsed.data.expiryDate ? new Date(parsed.data.expiryDate) : null;
@@ -2342,7 +2463,7 @@ regionalAdminRouter.patch(
         data: dataToUpdate,
       });
 
-      await writeAudit(req, "UPDATE_CONSUMABLE", "Consumable", id, { updatedFields: Object.keys(dataToUpdate) });
+      await writeAudit(req, "UPDATE_CONSUMABLE", "Consumable", id, { updatedFields: Object.keys(dataToUpdate), regionId });
       return res.json(updated);
     } catch (error: any) {
       return res.status(400).json({ message: error?.message || "Failed to update consumable" });
@@ -2353,6 +2474,7 @@ regionalAdminRouter.patch(
 regionalAdminRouter.patch(
   ["/equipment/:id", "/resource/equipment/:id"],
   async (req: AuthenticatedRequest, res) => {
+    const regionId = getRegionId(res);
     const id = String(req.params.id);
     const schema = z.object({
       name: z.string().optional(),
@@ -2360,7 +2482,6 @@ regionalAdminRouter.patch(
       status: z.enum(["AVAILABLE", "ASSIGNED_TO_BUS", "IN_MAINTENANCE", "DAMAGED", "MISSING"]).optional(),
       busId: z.string().optional().nullable(),
       cost: z.coerce.number().min(0).optional(),
-      storageUnit: z.string().optional(),
     });
 
     const parsed = schema.safeParse(req.body);
@@ -2369,12 +2490,44 @@ regionalAdminRouter.patch(
     }
 
     try {
+      const existing = await prisma.equipment.findUnique({
+        where: { id },
+        include: { Bus: { select: { regionId: true } } },
+      });
+      if (!existing) {
+        return res.status(404).json({ message: "Equipment not found" });
+      }
+
+      const regionRecord = await prisma.region.findUnique({
+        where: { id: regionId },
+        select: { name: true },
+      });
+      if (!isEquipmentInRegion(existing, regionId, regionRecord?.name)) {
+        return res.status(403).json({ message: "Equipment does not belong to your assigned region" });
+      }
+
+      if (parsed.data.busId) {
+        const targetBus = await prisma.bus.findFirst({
+          where: { id: parsed.data.busId, regionId },
+        });
+        if (!targetBus) {
+          return res.status(403).json({ message: "Target bus does not belong to your assigned region" });
+        }
+      }
+
+      const updateData: Record<string, any> = { ...parsed.data };
+      if (parsed.data.busId !== undefined) {
+        updateData.storageUnit = parsed.data.busId
+          ? "Assigned to Bus"
+          : `Regional Depot (${regionId})`;
+      }
+
       const updated = await prisma.equipment.update({
         where: { id },
-        data: parsed.data,
+        data: updateData,
       });
 
-      await writeAudit(req, "UPDATE_EQUIPMENT", "Equipment", id, { updatedFields: Object.keys(parsed.data) });
+      await writeAudit(req, "UPDATE_EQUIPMENT", "Equipment", id, { updatedFields: Object.keys(updateData), regionId });
       return res.json(updated);
     } catch (error: any) {
       return res.status(400).json({ message: error?.message || "Failed to update equipment" });
@@ -2397,6 +2550,23 @@ regionalAdminRouter.post("/issues", async (req: AuthenticatedRequest, res) => {
   if (!parsed.success) return res.status(400).json({ message: "Invalid issue payload" });
 
   try {
+    if (parsed.data.schoolId) {
+      const school = await prisma.school.findFirst({
+        where: { id: parsed.data.schoolId, regionId },
+      });
+      if (!school) {
+        return res.status(403).json({ message: "Selected school does not belong to your assigned region" });
+      }
+    }
+    if (parsed.data.busId) {
+      const bus = await prisma.bus.findFirst({
+        where: { id: parsed.data.busId, regionId },
+      });
+      if (!bus) {
+        return res.status(403).json({ message: "Selected bus does not belong to your assigned region" });
+      }
+    }
+
     const issue = await prisma.operationalIssue.create({
       data: {
         id: makeId(),
